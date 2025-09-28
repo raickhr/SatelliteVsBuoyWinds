@@ -119,8 +119,15 @@ def match_times(ds_sat, ds_buoy,
         if (endDate - thisDate).astype('timedelta64[s]').astype(int) > 21600:
             removeIndices.append(k)
             continue
-        
+
+
         thisTimeSeriesDS = ds_buoy.isel(TAO_TIME=slice(startIndex, endIndex+1))
+        timeDelta = np.array(thisTimeSeriesDS['TAO_TIME'] - thisDate, dtype='timedelta64[s]')
+        timeDelta = (timeDelta / np.timedelta64(1, 's')).astype('int64')
+        timeDelta = np.round(timeDelta/600)*600  # round to nearest 10 minutes
+        timeDelta = np.array(timeDelta, dtype='timedelta64[s]')
+        thisTimeSeriesDS = thisTimeSeriesDS.assign_coords({'TAO_TIME': timeDelta.astype('timedelta64[s]').astype(int)})
+        thisTimeSeriesDS = thisTimeSeriesDS.rename({'TAO_TIME': 'TIME_DELTA_SEC'})
         thisTimeSeriesDS = thisTimeSeriesDS.expand_dims({'QS_TIME': [ds_sat['QS_TIME'].values[idx_sat[k]]]}, axis=0)
         tseriesDS_list.append(thisTimeSeriesDS)
 
@@ -144,7 +151,7 @@ def process_matchup(lat, lon):
     buoy_file = BUOY_DIR / f'T_{coord_str}_xrr_COARE3p5_2013_2020_2hrMeanVar.nc'
     sat_file = SAT_DIR / f'T_{coord_str}_QuikSCAT_matchups_badOnly.nc'
     output_filename = f'T_{coord_str}QS_Matchup_badMatchupsTimeSeriesWin12Hrs.nc'
-    out_file = BUOY_DIR / METOP_DIR/ output_filename
+    out_file = BUOY_DIR / METOP_DIR/ 'forBadMatchUpsTseries'/output_filename
 
     if out_file.exists():
         try:
@@ -181,7 +188,22 @@ def process_matchup(lat, lon):
 
         ds_buoy = ds_buoy.sortby('TIME')
         ds_sat = ds_sat.sortby('QS_TIME')
+        ds_buoy = ds_buoy[['WDIR',
+                        'WSPD', 
+                        'UWND', 
+                        'VWND', 
+                        'SST', 
+                        'AIRT',  
+                        'RELH']]
+        ds_buoy = ds_buoy.rename_vars({'WDIR':'WDIR_TS',
+                                       'WSPD':'WSPD_TS', 
+                                       'UWND':'UWND_TS', 
+                                       'VWND':'VWND_TS', 
+                                       'SST':'SST_TS', 
+                                       'AIRT':'AIRT_TS', 
+                                       'RELH':'RELH_TS'})
 
+        
         ds_sat_matched, ds_buoy_matched = match_times(ds_sat, ds_buoy, coord_str=coord_str)
         if ds_sat_matched is None:
             return
@@ -201,4 +223,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
