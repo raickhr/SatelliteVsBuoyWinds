@@ -8,8 +8,8 @@ from datetime import datetime, timedelta
 
 #!/usr/bin/env python
 outDir= '../../downloads/WaveReanalysis/'
-usr='srai'
-pwd='CMEMSDamrewA4'
+usr=''
+pwd=''
 
 def downloadFile(currentDateTime,
                  outDir,
