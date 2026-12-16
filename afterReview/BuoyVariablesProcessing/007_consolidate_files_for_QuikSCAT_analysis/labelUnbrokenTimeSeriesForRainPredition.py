@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""
+Consolidate QuikSCAT–TAO–GLORYS–WAVE–ERA5 SLP matchups across all TAO
+locations into a single dataset, and compute a set of derived variables:
+
+- Extract location-specific 1D time series at standard TAO heights/depths.
+- Attach deployment indices per sample.
+- Decode and apply rain-related satellite QC flags.
+- Apply TAO QC filters to select "good" matchups.
+- Compute wind direction / vector components and various differences:
+    * QuikSCAT vs TAO (scalar and vector)
+    * Absolute QuikSCAT winds (corrected by GLORYS currents)
+    * Wave/current vs mean wind direction angles
+    * Model (nudge) winds vs observed winds
+
+The final result is written to:
+
+    ROOT_DIR / "CONSOLIDATED" / OUT_FNAME
+"""
+
+import os
+from pathlib import Path
+
+import numpy as np
+import xarray as xr
+
+from consolidate_utils import (
+    get_fileName_prefix,
+    add_deployment_index,
+    add_ambiguity_diagnostics,
+    compute_rain_mask,
+    select_good_matchups,
+    drop_nan_in_key_vars,
+    add_direction_diagnostics,
+    add_difference_diagnostics,
+)
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+
+LAT_LIST = [-9, -8, -5, -2, 0, 2, 5, 8, 9]
+LON_LIST = [-95, -110, -125, -140, -155, -170, -180, 165]
+TASKS = [(lat, lon) for lat in LAT_LIST for lon in LON_LIST]
+
+ROOT_DIR = Path(
+    "/srv/data2/srai_poseidon/srai_poseidon/observation/SatelliteVsBuoy/downloads"
+)
+
+# MATCH_DIR = ROOT_DIR / "Buoy/TAO_data/extracted/RAIN_10NWINDS_WIND_AIRT_SST_RH_2HR_MEAN_VAR"
+# MATCH_FORMAT = "RAIN_10NWINDS_WIND_AIRT_SST_RH_2hrMeanStdDev"
+
+MATCH_DIR = ROOT_DIR / "10SWINDS_10NWINDS_WIND_AIRT_SST_RH_RAIN_2HR_MEAN_VAR"
+MATCH_FORMAT = "ERAslp_density_RAIN_stressEqWnd_10SWINDS_10NWINDS_WIND_AIRT_SST_RH_RAIN_2HR_MEAN_VAR"
+
+DEP_ROOT = ROOT_DIR / "Buoy/TAO_data/extracted/WIND"
+DEP_FORMAT = "deployments_WIND"
+
+OUT_DIR = ROOT_DIR / "CONSOLIDATED"
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+OUT_FNAME = (
+    "All_TAO_locs_RAIN_10SWINDS_10NWINDS_WIND_AIRT_SST_RH_2hrMeanStdDev_contigiousLabelled.nc"
+)
+
+
+# =============================================================================
+# STEP 1b: SUBSETTING PER LOCATION
+# =============================================================================
+
+
+def get_location_subset(ds: xr.Dataset, lat: float, lon: float) -> xr.Dataset:
+    """
+    Extract a 1D time series subset at a given TAO location.
+
+    Operations
+    ----------
+    - Select TAO variables at specific HEIGHT / DEPTH (winds, SST, AIRT, RH, U10).
+    - Copy over wave, ocean (GLORYS) and ERA5 SLP variables (at nearest point).
+    - Attach fixed LATITUDE / LONGITUDE arrays (per sample).
+    - Add 'Deployment index' via deployment coverage files.
+    - Process QuikSCAT ambiguity variables.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        Full matchup dataset for this TAO location.
+    lat : float
+        Signed latitude.
+    lon : float
+        Signed longitude.
+
+    Returns
+    -------
+    xr.Dataset
+        Subset dataset defined on TAO_TIME, ready for concatenation.
+    """
+    # Normalize longitude to [0, 360)
+    lon_mod = (lon + 360.0) % 360.0
+
+    subds = xr.Dataset()
+
+    # --- Variable groups -------------------------------------------------
+    wind_vars = [
+        "WDIR",
+        "WDIR_QC",
+        "WDIR_DM",
+        "WSPD",
+        "WSPD_QC",
+        "WSPD_DM",
+        "UWND",
+        "VWND",
+    ]
+
+    sst_vars = ["SST", "SST_QC", "SST_DM"]
+
+    airt_vars = ["AIRT", "AIRT_QC", "AIRT_DM"]
+
+    rh_vars = ["RELH", "RELH_QC", "RELH_DM"]
+
+    rain_vars = ["RAIN", "RAIN_QC", "RAIN_DM"]
+
+    u10_vars = ["WSPD_10N", "WSPD_10", "U10N_x", "U10N_y"]
+
+    u10s_vars = ["WSPD_10S", "UWND_10S", "VWND_10S"]
+
+    era_vars = ["slp", "rho"]
+
+    stat_vars = [
+        "SST - AIRT",
+        "mean_WSPD",
+        "std_WSPD",
+        "mean_WSPD_10N",
+        "std_WSPD_10N",
+        "mean_U10N_x",
+        "std_U10N_x",
+        "mean_U10N_y",
+        "std_U10N_y",
+        "mean_WSPD_10S",
+        "std_WSPD_10S",
+        "mean_UWND_10S",
+        "std_UWND_10S",
+        "mean_VWND_10S",
+        "std_VWND_10S",
+        "mean_rho",
+        "std_rho",
+        "mean_slp",
+        "std_slp",
+        "mean_cosWDIR",
+        "std_cosWDIR",
+        "mean_sinWDIR",
+        "std_sinWDIR",
+        "mean_SST",
+        "std_SST",
+        "mean_AIRT",
+        "std_AIRT",
+        "mean_SST - AIRT",
+        "std_SST - AIRT",
+        "mean_RELH",
+        "std_RELH",
+        "mean_RAIN",
+        "std_RAIN",
+    ]
+
+    # --- TAO: select levels ----------------------------------------------
+    for var in wind_vars:
+        subds[var] = ds[var].sel(HEIGHT=4)
+
+    for var in sst_vars:
+        subds[var] = ds[var].sel(DEPTH=1)
+
+    for var in airt_vars:
+        subds[var] = ds[var].sel(HEIGHT=3)
+
+    for var in rh_vars:
+        subds[var] = ds[var].sel(HEIGHT=3)
+
+    for var in rain_vars:
+        subds[var] = ds[var].sel(HEIGHT=3)
+
+    for var in u10_vars:
+        subds[var] = ds[var].sel(HEIGHT=10)
+
+    for var in u10s_vars:
+        subds[var] = ds[var]
+
+    for var in era_vars:
+        if var in ds:
+            subds[var] = ds[var]
+
+    # Drop vertical coordinates if they exist
+    for drop_var in ["HEIGHT", "DEPTH"]:
+        if drop_var in subds:
+            subds = subds.drop_vars(drop_var)
+
+    # Statistics (already 1D in time)
+    for var in stat_vars:
+        if var in ds:
+            subds[var] = ds[var]
+
+    # LAT/LON as 1D arrays on TAO_TIME
+    nt = len(subds["TAO_TIME"])
+    subds["LATITUDE"] = xr.DataArray(lat * np.ones(nt, dtype=float), dims=["TAO_TIME"])
+    subds["LONGITUDE"] = xr.DataArray(lon_mod * np.ones(nt, dtype=float), dims=["TAO_TIME"])
+
+    # TAO time
+    subds["TAO_TIME"] = ds["TAO_TIME"]
+
+    # --- Add deployment index -------------------------------------------
+    subds = add_deployment_index(subds, lat, lon, DEP_ROOT, DEP_FORMAT, time_var = "TAO_TIME")
+
+    return subds
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+
+
+def main():
+    # ---------------------------------------------------------------------
+    # 1) Loop over locations, build concatenated dataset along 'count'
+    # ---------------------------------------------------------------------
+    all_ds = xr.Dataset()
+    data_count = 0
+    file_count = 0
+
+    for lat, lon in TASKS:
+        prefix = get_fileName_prefix(lon, lat)
+        match_fname = MATCH_DIR / f"{prefix}_{MATCH_FORMAT}.nc"
+
+        if not os.path.isfile(match_fname):
+            continue
+
+        print(f"Processing {prefix}")
+        rds = xr.open_dataset(match_fname)
+        rds = rds.rename({"TIME": "TAO_TIME"})
+        ds_loc = get_location_subset(rds, lat, lon)
+        rds.close()
+
+        # Turn TAO_TIME into a global 'count' index
+        tao_time = ds_loc["TAO_TIME"].values
+        ds_loc = ds_loc.rename({"TAO_TIME": "count"})
+        n_local = ds_loc.sizes["count"]
+
+        ds_loc["count"] = xr.DataArray(
+            np.arange(data_count, data_count + n_local), dims=["count"]
+        )
+        ds_loc["TAO_TIME"] = xr.DataArray(tao_time, dims=["count"])
+
+        data_count += n_local
+
+        if file_count == 0:
+            all_ds = ds_loc
+        else:
+            all_ds = xr.concat((all_ds, ds_loc), dim="count")
+        file_count += 1
+
+    if file_count == 0:
+        print("No matchup files found. Nothing to do.")
+        return
+
+    # Drop any leftover structural coordinates
+    for dv in ["HEIGHT", "DEPTH"]:
+        if dv in all_ds:
+            all_ds = all_ds.drop_vars(dv)
+
+    # ---------------------------------------------------------------------
+    # 3) Select good TAO/QuikSCAT matchups (no rain + good TAO QC)
+    # ---------------------------------------------------------------------
+    good_ds = select_good_matchups(all_ds)
+
+    # ---------------------------------------------------------------------
+    # 4) Drop samples with NaNs in key variables
+    # ---------------------------------------------------------------------
+    key_vars = [
+        "WSPD",
+        "WSPD_10N",
+        "U10N_x", 
+        "U10N_y",
+        "WSPD_10S",
+        "UWND_10S",
+        "VWND_10S",
+        "WDIR",
+        "SST",
+        "RELH",
+        "AIRT",
+        "RAIN",
+        "rho",
+        "slp",
+        "SST - AIRT",
+        
+        "mean_WSPD_10S",
+        "mean_UWND_10S",
+        "mean_VWND_10S",
+        "mean_WSPD",
+        "mean_SST",
+        "mean_RELH",
+        "mean_AIRT",
+        "mean_SST - AIRT",
+        "mean_RAIN",
+        "mean_rho",
+        "mean_slp",
+
+
+        "std_WSPD_10S",
+        "std_UWND_10S",
+        "std_VWND_10S",
+        "std_WSPD",
+        "std_SST",
+        "std_RELH",
+        "std_AIRT",
+        "std_SST - AIRT",
+        "std_cosWDIR",
+        "std_sinWDIR",
+        "std_U10N_x",
+        "std_U10N_y",
+        "std_RAIN",
+        "std_rho",
+        "std_slp",
+    ]
+
+    good_ds = drop_nan_in_key_vars(good_ds, key_vars)
+
+    # ---------------------------------------------------------------------
+    # 5) Rename some variables to clearer names
+    # ---------------------------------------------------------------------
+    good_ds = good_ds.rename_vars(
+        {
+            "WSPD": "WSPD (TAO)",
+            "WDIR": "WDIR (TAO)",
+            "UWND": "UWND (TAO)",
+            "VWND": "VWND (TAO)",
+            "WSPD_10N": "WSPD_10N (TAO)",
+            "WSPD_10": "WSPD_10 (TAO)",
+            "U10N_x": "UWND_10N (TAO)",
+            "U10N_y": "VWND_10N (TAO)",
+            "SST": "SST (TAO)",
+            "RELH": "RELH (TAO)",
+            "AIRT": "AIRT (TAO)",
+            "RAIN": "RAIN (TAO)",
+            "mean_U10N_x": "mean_UWND_10N",
+            "mean_U10N_y": "mean_VWND_10N",
+            "std_U10N_x": "std_UWND_10N",
+            "std_U10N_y": "std_VWND_10N",
+        }
+    )
+
+    # ---------------------------------------------------------------------
+    # 6) Direction-related diagnostics
+    # ---------------------------------------------------------------------
+    mean_dir = np.rad2deg(np.arctan2(good_ds["mean_VWND_10N"], good_ds["mean_UWND_10N"]))
+    mean_dir = (mean_dir + 360.0) % 360.0
+    mean_dir = xr.where(mean_dir > 180.0, mean_dir - 360.0, mean_dir)
+    good_ds["mean_WDIR"] = mean_dir
+
+
+    # ---------------------------------------------------------------------
+    # 7) Save final consolidated dataset
+    # ---------------------------------------------------------------------
+    out_path = OUT_DIR / OUT_FNAME
+    good_ds.to_netcdf(out_path)
+    print(f"Saved cleaned consolidated dataset to {out_path}")
+
+
+if __name__ == "__main__":
+    main()
